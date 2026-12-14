@@ -12,4 +12,5 @@
     <File Path="README.md" />
   </Folder>
   <Project Path="Raccoon.AutoPortForward/Raccoon.AutoPortForward.csproj" />
+  <Project Path="Raccoon.AutoPortForward.Tests/Raccoon.AutoPortForward.Tests.csproj" />
 </Solution>

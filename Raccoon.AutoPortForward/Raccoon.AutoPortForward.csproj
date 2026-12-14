@@ -17,4 +17,8 @@
     <PackageReference Include="Usa.Smart.Core" Version="3.2.0" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Raccoon.AutoPortForward.Tests" />
+  </ItemGroup>
+
 </Project>

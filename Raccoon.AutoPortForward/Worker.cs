@@ -118,6 +118,11 @@ internal sealed class Worker : BackgroundService
 
             log.InfoClientConnected();
 
+            if (setting.PortForwards.Any(static x => x.Remote) && !RemoteForwardEofPropagation.Enable(client))
+            {
+                log.WarningRemoteForwardEofPropagationUnavailable();
+            }
+
             var forwardedPorts = new List<ForwardedPort>(setting.PortForwards.Length);
             foreach (var forward in setting.PortForwards)
             {
