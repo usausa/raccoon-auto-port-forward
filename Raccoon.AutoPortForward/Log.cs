@@ -25,6 +25,9 @@ internal static partial class Log
     [LoggerMessage(Level = LogLevel.Warning, Message = "Forwarded port stop failed. exceptionType=[{exceptionType}]")]
     public static partial void WarningPortStopFailed(this ILogger logger, Exception ex, string exceptionType);
 
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Forwarded port start failed. kind=[{kind}], bind=[{boundHost}:{boundPort}], target=[{host}:{port}]")]
+    public static partial void WarningPortStartFailed(this ILogger logger, Exception ex, string kind, string boundHost, uint boundPort, string host, uint port);
+
     [LoggerMessage(Level = LogLevel.Warning, Message = "Remote forward EOF propagation is not available.")]
     public static partial void WarningRemoteForwardEofPropagationUnavailable(this ILogger logger);
 

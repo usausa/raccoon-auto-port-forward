@@ -1,5 +1,6 @@
 namespace Raccoon.AutoPortForward;
 
+using System.Collections.Concurrent;
 using System.Net.Sockets;
 
 using Microsoft.Extensions.Options;
@@ -135,7 +136,29 @@ internal sealed class Worker : BackgroundService
                 forwardedPorts.Add(forwardedPort);
             }
 
-            Parallel.ForEach(forwardedPorts, forwardedPort => forwardedPort.Start());
+            var failedPorts = StartForwardedPorts(forwardedPorts, stoppingToken);
+            foreach (var failedPort in failedPorts)
+            {
+                try
+                {
+                    client.RemoveForwardedPort(failedPort);
+                }
+                catch (Exception e) when (e is SshException or SocketException or ObjectDisposedException or IOException)
+                {
+                    log.WarningPortStopFailed(e, e.GetType().Name);
+                }
+                finally
+                {
+                    try
+                    {
+                        failedPort.Dispose();
+                    }
+                    catch (Exception e) when (e is SshException or SocketException or ObjectDisposedException or IOException)
+                    {
+                        log.WarningPortStopFailed(e, e.GetType().Name);
+                    }
+                }
+            }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
@@ -149,6 +172,36 @@ internal sealed class Worker : BackgroundService
             DisposeClient();
             throw;
         }
+    }
+
+    internal IReadOnlyList<ForwardedPort> StartForwardedPorts(IReadOnlyList<ForwardedPort> forwardedPorts, CancellationToken stoppingToken)
+    {
+        stoppingToken.ThrowIfCancellationRequested();
+        var failures = new ConcurrentBag<(ForwardedPort Port, Exception Error)>();
+        Parallel.ForEach(forwardedPorts, new ParallelOptions { CancellationToken = stoppingToken }, forwardedPort =>
+        {
+            try
+            {
+                stoppingToken.ThrowIfCancellationRequested();
+                forwardedPort.Start();
+            }
+            catch (Exception e) when (e is SshException or SocketException or InvalidOperationException or IOException)
+            {
+                failures.Add((forwardedPort, e));
+                var (kind, boundHost, boundPort, host, port) = forwardedPort switch
+                {
+                    ForwardedPortLocal local => ("local", local.BoundHost, local.BoundPort, local.Host, local.Port),
+                    ForwardedPortRemote remote => ("remote", remote.BoundHost, remote.BoundPort, remote.Host, remote.Port),
+                    _ => (forwardedPort.GetType().Name, string.Empty, 0u, string.Empty, 0u)
+                };
+                log.WarningPortStartFailed(e, kind, boundHost, boundPort, host, port);
+            }
+        });
+        if ((forwardedPorts.Count > 0) && (failures.Count == forwardedPorts.Count))
+        {
+            throw new AggregateException("All forwarded ports failed to start.", failures.Select(failure => failure.Error));
+        }
+        return failures.Select(failure => failure.Port).ToArray();
     }
 
     private void DisposeClient()
@@ -172,6 +225,10 @@ internal sealed class Worker : BackgroundService
                 log.WarningPortStopFailed(e, e.GetType().Name);
             }
             catch (SocketException e)
+            {
+                log.WarningPortStopFailed(e, e.GetType().Name);
+            }
+            catch (ObjectDisposedException e)
             {
                 log.WarningPortStopFailed(e, e.GetType().Name);
             }
