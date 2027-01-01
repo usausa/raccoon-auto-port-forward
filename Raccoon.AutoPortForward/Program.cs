@@ -1,3 +1,5 @@
+using Microsoft.Extensions.Options;
+
 using Raccoon.AutoPortForward;
 
 using Serilog;
@@ -19,13 +21,16 @@ builder.Services.AddSerilog(options =>
 });
 
 // Setting
-builder.Services.AddOptions<SshSetting>().Bind(builder.Configuration.GetSection("SSH"));
+builder.Services.AddSingleton<IValidateOptions<SshSetting>, SshSettingValidator>();
+builder.Services.AddOptions<SshSetting>()
+    .Bind(builder.Configuration.GetSection("SSH"))
+    .ValidateOnStart();
 
 // Worker
 builder.Services.AddHostedService<Worker>();
 
 // Build
-var host = builder.Build();
+using var host = builder.Build();
 
 var log = host.Services.GetRequiredService<ILogger<Program>>();
 

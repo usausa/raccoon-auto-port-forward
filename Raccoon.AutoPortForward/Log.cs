@@ -25,6 +25,9 @@ internal static partial class Log
     [LoggerMessage(Level = LogLevel.Warning, Message = "Forwarded port stop failed. exceptionType=[{exceptionType}]")]
     public static partial void WarningPortStopFailed(this ILogger logger, Exception ex, string exceptionType);
 
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Forwarded port channel failed. kind=[{kind}], bind=[{boundHost}:{boundPort}], target=[{host}:{port}]")]
+    public static partial void WarningPortChannelFailed(this ILogger logger, Exception ex, string kind, string boundHost, uint boundPort, string host, uint port);
+
     [LoggerMessage(Level = LogLevel.Warning, Message = "Forwarded port start failed. kind=[{kind}], bind=[{boundHost}:{boundPort}], target=[{host}:{port}]")]
     public static partial void WarningPortStartFailed(this ILogger logger, Exception ex, string kind, string boundHost, uint boundPort, string host, uint port);
 
@@ -41,4 +44,7 @@ internal static partial class Log
 
     [LoggerMessage(Level = LogLevel.Error, Message = "Error occurred.")]
     public static partial void ErrorErrorOccurred(this ILogger logger, Exception ex);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Server is not responding. timeout=[{timeout}]")]
+    public static partial void ErrorNotResponding(this ILogger logger, int timeout);
 }

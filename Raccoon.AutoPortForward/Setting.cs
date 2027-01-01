@@ -33,5 +33,5 @@ internal sealed class SshSetting
 
     public int ConnectTimeout { get; set; } = 15;
 
-    public PortForwardsSetting[] PortForwards { get; set; } = default!;
+    public PortForwardsSetting[] PortForwards { get; set; } = [];
 }

@@ -1,6 +1,6 @@
 namespace Raccoon.AutoPortForward;
 
-using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net.Sockets;
 
 using Microsoft.Extensions.Options;
@@ -17,6 +17,8 @@ internal sealed class Worker : BackgroundService
 #pragma warning disable CA2213
     private SshClient? client;
 #pragma warning restore CA2213
+
+    private ForwardedPort?[] forwardedPorts = [];
 
     private TaskCompletionSource<bool>? disconnectSignal;
 
@@ -39,14 +41,18 @@ internal sealed class Worker : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var reconnectDelay = TimeSpan.FromSeconds(setting.ReconnectDelay);
+        var keepAliveInterval = TimeSpan.FromSeconds(setting.KeepAliveInterval);
 
         while (!stoppingToken.IsCancellationRequested)
         {
+            var connecting = false;
             try
             {
                 if ((client is null) || !client.IsConnected)
                 {
+                    connecting = true;
                     await SetupConnection(stoppingToken);
+                    connecting = false;
                 }
 
                 if (client is not null)
@@ -54,6 +60,8 @@ internal sealed class Worker : BackgroundService
                     var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                     Volatile.Write(ref disconnectSignal, tcs);
 
+                    var lastStart = Stopwatch.GetTimestamp();
+                    var lastKeepAlive = lastStart;
                     while (client.IsConnected && !stoppingToken.IsCancellationRequested)
                     {
                         var delayTask = Task.Delay(1000, stoppingToken);
@@ -61,6 +69,24 @@ internal sealed class Worker : BackgroundService
                         if (completed == tcs.Task)
                         {
                             break;
+                        }
+
+                        if ((keepAliveInterval > TimeSpan.Zero) && (Stopwatch.GetElapsedTime(lastKeepAlive) >= keepAliveInterval))
+                        {
+                            var currentClient = client;
+                            if (!await Task.Run(() => IsResponding(currentClient), stoppingToken).WaitAsync(stoppingToken))
+                            {
+                                log.ErrorNotResponding(setting.ConnectTimeout);
+                                client.ConnectionInfo.Timeout = TimeSpan.FromSeconds(1);
+                                break;
+                            }
+                            lastKeepAlive = Stopwatch.GetTimestamp();
+                        }
+
+                        if (Stopwatch.GetElapsedTime(lastStart) >= reconnectDelay)
+                        {
+                            StartForwardedPorts(client, stoppingToken);
+                            lastStart = Stopwatch.GetTimestamp();
                         }
                     }
                 }
@@ -70,7 +96,10 @@ internal sealed class Worker : BackgroundService
             }
             catch (Exception e)
             {
-                log.ErrorUnhandledException(e);
+                if (!connecting)
+                {
+                    log.ErrorUnhandledException(e);
+                }
             }
             finally
             {
@@ -101,7 +130,8 @@ internal sealed class Worker : BackgroundService
         {
             var ci = new ConnectionInfo(setting.Host, setting.Port, setting.Username, new PrivateKeyAuthenticationMethod(setting.Username, new PrivateKeyFile(setting.PrivateKey, setting.Passphrase)))
             {
-                Timeout = TimeSpan.FromSeconds(setting.ConnectTimeout)
+                Timeout = TimeSpan.FromSeconds(setting.ConnectTimeout),
+                RetryAttempts = 1
             };
             if (setting.DisableCompression)
             {
@@ -109,13 +139,9 @@ internal sealed class Worker : BackgroundService
                 ci.CompressionAlgorithms.Add("none", null);
             }
 
-            client = new SshClient(ci)
-            {
-                KeepAliveInterval = TimeSpan.FromSeconds(setting.KeepAliveInterval)
-            };
-            client.ErrorOccurred += ClientOnErrorOccurred;
-
+            client = new SshClient(ci);
             await client.ConnectAsync(stoppingToken);
+            client.ErrorOccurred += ClientOnErrorOccurred;
 
             log.InfoClientConnected();
 
@@ -124,41 +150,8 @@ internal sealed class Worker : BackgroundService
                 log.WarningRemoteForwardEofPropagationUnavailable();
             }
 
-            var forwardedPorts = new List<ForwardedPort>(setting.PortForwards.Length);
-            foreach (var forward in setting.PortForwards)
-            {
-#pragma warning disable CA2000
-                var forwardedPort = forward.Remote
-                    ? (ForwardedPort)new ForwardedPortRemote(forward.BoundHost, forward.BoundPort, forward.Host, forward.Port)
-                    : new ForwardedPortLocal(forward.BoundHost, forward.BoundPort, forward.Host, forward.Port);
-#pragma warning restore CA2000
-                client.AddForwardedPort(forwardedPort);
-                forwardedPorts.Add(forwardedPort);
-            }
-
-            var failedPorts = StartForwardedPorts(forwardedPorts, stoppingToken);
-            foreach (var failedPort in failedPorts)
-            {
-                try
-                {
-                    client.RemoveForwardedPort(failedPort);
-                }
-                catch (Exception e) when (e is SshException or SocketException or ObjectDisposedException or IOException)
-                {
-                    log.WarningPortStopFailed(e, e.GetType().Name);
-                }
-                finally
-                {
-                    try
-                    {
-                        failedPort.Dispose();
-                    }
-                    catch (Exception e) when (e is SshException or SocketException or ObjectDisposedException or IOException)
-                    {
-                        log.WarningPortStopFailed(e, e.GetType().Name);
-                    }
-                }
-            }
+            forwardedPorts = new ForwardedPort?[setting.PortForwards.Length];
+            StartForwardedPorts(client, stoppingToken);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
@@ -174,34 +167,58 @@ internal sealed class Worker : BackgroundService
         }
     }
 
-    internal IReadOnlyList<ForwardedPort> StartForwardedPorts(IReadOnlyList<ForwardedPort> forwardedPorts, CancellationToken stoppingToken)
+    private static bool IsResponding(SshClient currentClient)
     {
-        stoppingToken.ThrowIfCancellationRequested();
-        var failures = new ConcurrentBag<(ForwardedPort Port, Exception Error)>();
-        Parallel.ForEach(forwardedPorts, new ParallelOptions { CancellationToken = stoppingToken }, forwardedPort =>
+        try
         {
+            using var command = currentClient.CreateCommand("exit");
+            _ = command.ExecuteAsync();
+            return true;
+        }
+        catch (SshOperationTimeoutException)
+        {
+            return false;
+        }
+        catch (SshException)
+        {
+            return true;
+        }
+    }
+
+    private void StartForwardedPorts(SshClient currentClient, CancellationToken stoppingToken)
+    {
+        for (var i = 0; i < forwardedPorts.Length; i++)
+        {
+            stoppingToken.ThrowIfCancellationRequested();
+
+            var forwardedPort = forwardedPorts[i];
+            if (forwardedPort is { IsStarted: true })
+            {
+                continue;
+            }
+
+            var forward = setting.PortForwards[i];
             try
             {
-                stoppingToken.ThrowIfCancellationRequested();
+                if (forwardedPort is null)
+                {
+#pragma warning disable CA2000
+                    forwardedPort = forward.Remote
+                        ? new ForwardedPortRemote(forward.BoundHost, forward.BoundPort, forward.Host, forward.Port)
+                        : new ForwardedPortLocal(forward.BoundHost, forward.BoundPort, forward.Host, forward.Port);
+#pragma warning restore CA2000
+                    forwardedPort.Exception += (_, e) => PortOnException(forward, e.Exception);
+                    currentClient.AddForwardedPort(forwardedPort);
+                    forwardedPorts[i] = forwardedPort;
+                }
+
                 forwardedPort.Start();
             }
-            catch (Exception e) when (e is SshException or SocketException or InvalidOperationException or IOException)
+            catch (Exception e) when (e is SshException or SocketException)
             {
-                failures.Add((forwardedPort, e));
-                var (kind, boundHost, boundPort, host, port) = forwardedPort switch
-                {
-                    ForwardedPortLocal local => ("local", local.BoundHost, local.BoundPort, local.Host, local.Port),
-                    ForwardedPortRemote remote => ("remote", remote.BoundHost, remote.BoundPort, remote.Host, remote.Port),
-                    _ => (forwardedPort.GetType().Name, string.Empty, 0u, string.Empty, 0u)
-                };
-                log.WarningPortStartFailed(e, kind, boundHost, boundPort, host, port);
+                log.WarningPortStartFailed(e, forward.Remote ? "remote" : "local", forward.BoundHost, forward.BoundPort, forward.Host, forward.Port);
             }
-        });
-        if ((forwardedPorts.Count > 0) && (failures.Count == forwardedPorts.Count))
-        {
-            throw new AggregateException("All forwarded ports failed to start.", failures.Select(failure => failure.Error));
         }
-        return failures.Select(failure => failure.Port).ToArray();
     }
 
     private void DisposeClient()
@@ -245,6 +262,14 @@ internal sealed class Worker : BackgroundService
         catch (SocketException e)
         {
             log.WarningClientDisposalFailed(e, e.GetType().Name);
+        }
+    }
+
+    private void PortOnException(PortForwardsSetting forward, Exception e)
+    {
+        if (e is not SshConnectionException)
+        {
+            log.WarningPortChannelFailed(e, forward.Remote ? "remote" : "local", forward.BoundHost, forward.BoundPort, forward.Host, forward.Port);
         }
     }
 

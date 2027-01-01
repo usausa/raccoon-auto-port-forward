@@ -7,14 +7,83 @@ using System.Net.Sockets;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
+using Renci.SshNet;
+
 using Xunit;
 
 public sealed class RemoteForwardTest
 {
     private const int RemotePort = 18443;
 
+    private const int OtherRemotePort = 18444;
+
     [Fact]
     public async Task ClientCloseIsPropagatedToTarget()
+    {
+        var setting = CreateSetting();
+        var host = setting.Host;
+        var cancel = TestContext.Current.CancellationToken;
+
+        using var target = new TcpListener(IPAddress.Loopback, 0);
+        target.Start();
+        var targetPort = ((IPEndPoint)target.LocalEndpoint).Port;
+
+        setting.PortForwards =
+        [
+            new PortForwardsSetting { Remote = true, BoundHost = host, BoundPort = RemotePort, Host = "127.0.0.1", Port = (uint)targetPort }
+        ];
+
+        using var worker = new Worker(NullLogger<Worker>.Instance, Options.Create(setting));
+        await worker.StartAsync(cancel);
+
+        var read = await CloseClientAndReadTargetAsync(target, host, cancel);
+
+        await worker.StopAsync(cancel);
+
+        Assert.Equal(0, read);
+    }
+
+    [Fact]
+    public async Task OccupiedPortIsStartedAfterRelease()
+    {
+        var setting = CreateSetting();
+        var host = setting.Host;
+        var cancel = TestContext.Current.CancellationToken;
+
+        using var target = new TcpListener(IPAddress.Loopback, 0);
+        target.Start();
+        var targetPort = ((IPEndPoint)target.LocalEndpoint).Port;
+        using var otherTarget = new TcpListener(IPAddress.Loopback, 0);
+        otherTarget.Start();
+        var otherTargetPort = ((IPEndPoint)otherTarget.LocalEndpoint).Port;
+
+        using var keyFile = new PrivateKeyFile(setting.PrivateKey);
+        using var holder = new SshClient(host, setting.Port, setting.Username, keyFile);
+        await holder.ConnectAsync(cancel);
+        using var held = new ForwardedPortRemote(host, RemotePort, "127.0.0.1", (uint)targetPort);
+        holder.AddForwardedPort(held);
+        held.Start();
+
+        setting.ReconnectDelay = 1;
+        setting.PortForwards =
+        [
+            new PortForwardsSetting { Remote = true, BoundHost = host, BoundPort = RemotePort, Host = "127.0.0.1", Port = (uint)targetPort },
+            new PortForwardsSetting { Remote = true, BoundHost = host, BoundPort = OtherRemotePort, Host = "127.0.0.1", Port = (uint)otherTargetPort }
+        ];
+
+        using var worker = new Worker(NullLogger<Worker>.Instance, Options.Create(setting));
+        await worker.StartAsync(cancel);
+
+        Assert.True(await IsForwardedAsync(otherTarget, host, OtherRemotePort, cancel));
+
+        held.Stop();
+
+        Assert.True(await IsForwardedAsync(target, host, RemotePort, cancel));
+
+        await worker.StopAsync(cancel);
+    }
+
+    private static SshSetting CreateSetting()
     {
         var host = Environment.GetEnvironmentVariable("RACCOON_TEST_SSH_HOST");
         var port = Environment.GetEnvironmentVariable("RACCOON_TEST_SSH_PORT");
@@ -25,32 +94,31 @@ public sealed class RemoteForwardTest
             Assert.Skip("SSH server is not configured.");
         }
 
-        var cancel = TestContext.Current.CancellationToken;
-
-        using var target = new TcpListener(IPAddress.Loopback, 0);
-        target.Start();
-        var targetPort = ((IPEndPoint)target.LocalEndpoint).Port;
-
-        var setting = new SshSetting
+        return new SshSetting
         {
             Host = host,
             Port = Int32.Parse(port, CultureInfo.InvariantCulture),
             Username = user,
-            PrivateKey = key,
-            PortForwards =
-            [
-                new PortForwardsSetting { Remote = true, BoundHost = host, BoundPort = RemotePort, Host = "127.0.0.1", Port = (uint)targetPort }
-            ]
+            PrivateKey = key
         };
+    }
 
-        using var worker = new Worker(NullLogger<Worker>.Instance, Options.Create(setting));
-        await worker.StartAsync(cancel);
+    private static async Task<bool> IsForwardedAsync(TcpListener target, string host, int port, CancellationToken cancel)
+    {
+        var timeout = DateTime.UtcNow.AddSeconds(15);
+        while (!target.Pending() && (DateTime.UtcNow < timeout))
+        {
+            using var client = await ConnectAsync(host, port, cancel).ConfigureAwait(false);
+            await Task.Delay(500, cancel).ConfigureAwait(false);
+        }
 
-        var read = await CloseClientAndReadTargetAsync(target, host, cancel);
+        if (!target.Pending())
+        {
+            return false;
+        }
 
-        await worker.StopAsync(cancel);
-
-        Assert.Equal(0, read);
+        using var server = await target.AcceptTcpClientAsync(cancel).ConfigureAwait(false);
+        return true;
     }
 
     private static async Task<int> CloseClientAndReadTargetAsync(TcpListener target, string host, CancellationToken cancel)
